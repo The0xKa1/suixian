@@ -7,6 +7,7 @@
 - MP3 / WAV 等浏览器可解码录音，或 `.mid` / `.midi` 文件，与谱面内容匹配。
 - 播放 / 暂停、拖动进度、谱面光标、提前跨页缓冲和淡入淡出。
 - 本地谱库；有音符参考时可使用实验性的麦克风跟随。
+- 单乐器分谱可用本机 AI。吉他纯六线和五六线混排另用弦品识别，图片 TAB 可核对弦品、部分技法和有依据的起音间隔，保留原件。
 
 ## 启动
 需要 Node.js（支持 `--experimental-strip-types`）、npm 和 Python 3。
@@ -14,11 +15,13 @@
 ```sh
 npm ci
 npm run setup:omr  # 首次安装本机识谱引擎，当前安装脚本支持 macOS Apple Silicon
+npm run setup:ai   # 可选，需 uv，吉他谱另需命令行 tesseract
 npm run dev
 ```
 
 打开 <http://127.0.0.1:5173/>。前端使用 5173，本机识谱服务使用 5174。
 只试 MusicXML 和 MIDI 时可运行 `npm run dev:web`，无需安装识谱引擎。
+待核对的谱请先「查看弦品」或「重新排版」，对照原件后再确认。详见[本机识谱](docs/research/omr.md)、[分谱实测](specs/001-local-omr/results.md)、[吉他谱对比](specs/002-guitar-tab/results.md)、[指弹节奏评测](specs/003-tab-rhythm/results.md)和[混排双声部实测](specs/004-align-voices/results.md)。
 
 ## 试用 MIDI
 点击「上传谱子」，一起选择：

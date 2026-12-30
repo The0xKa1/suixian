@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 
 from musicxml_reference import RecognitionError, notation_xml, parse_reference
 from omr_geometry import read_cursor_geometry
+import local_ai
 from local_process import REQUEST, RecognitionCancelled, check_cancelled, run_local, stop_children
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -76,8 +77,8 @@ def decode_page(page: dict, target: Path) -> Path:
     path.write_bytes(data)
     # macOS image decoding also checks actual dimensions, not the client metadata.
     width, height = image_dimensions(path)
-    if width * height > 40_000_000 or min(width, height) < 80:
-        raise RecognitionError("谱页尺寸不适合识别（最短边至少 80 像素，总像素不超过 4000 万）。")
+    if width * height > 40_000_000 or min(width, height) < 48 or max(width, height) > 30000:
+        raise RecognitionError("谱页尺寸不适合识别（最短边至少 48 像素，总像素不超过 4000 万）。")
     if kind == "webp":
         converted = target.with_suffix(".png")
         result = run_local(["/usr/bin/sips", "-s", "format", "png", str(path), "--out", str(converted)], capture_output=True, timeout=20)
@@ -100,6 +101,7 @@ def recognize(payload: dict) -> dict:
     notation_sources, notation_bytes = [], 0
     notation_unavailable = None
     engines = set()
+    reviews = set()
     with tempfile.TemporaryDirectory(prefix="suixian-omr-") as directory:
         workspace = Path(directory)
         paths = [decode_page(page, workspace / f"page-{index + 1:02}") for index, page in enumerate(pages)]
@@ -113,14 +115,25 @@ def recognize(payload: dict) -> dict:
             output.mkdir()
             try:
                 from tab_ocr import recognize_tab
-                tab_result = recognize_tab(path, output, index, beat_offset)
+                info = local_ai.analyze(path, min(150, max(1, 600 - (time.monotonic() - started))))
+                tab_result = None
+                if info is None:
+                    tab_result = recognize_tab(path, output, index, beat_offset)
+                elif info["kind"] == "tab":
+                    tab_result, review = local_ai.read_guitar(info, path, output, index, beat_offset)
+                    if review:
+                        reviews.add(review)
                 if tab_result is not None:
                     parsed, duration = tab_result
-                    engines.add("Tesseract TAB (standard tuning)")
-                    # TAB OCR detects fret attacks, not measured rhythm/rests or
-                    # bars. Its ordinal beat placeholders cannot become notation.
-                    notation_unavailable = "六线谱识别尚未提取节奏与小节，暂不能重新排版。"
+                    engines.add(local_ai.TAB_ENGINE if info else "Tesseract TAB (standard tuning)")
+                    # Local intervals alone are insufficient to engrave voices.
+                    notation_unavailable = "六线谱节奏与小节结构未完整还原，暂不能重新排版。"
                     notation_sources.clear()
+                elif info and info["kind"] == "ai":
+                    score_data = info["xml"].encode()
+                    parsed, duration = parse_reference(score_data, index, beat_offset)
+                    reviews.add("AI 校正过节奏，请对照原件核对。" if info["repaired"] else "AI 分谱待核对，请检查音高、节奏和延音。")
+                    engines.add(local_ai.AI_ENGINE)
                 else:
                     command = [str(JAVA), "-Djava.awt.headless=true", f"-Duser.home={home}", f"-Djava.io.tmpdir={workspace}", "-Xmx2G", "-cp", str(APP / "app/*"), "Audiveris", "-batch", "-transcribe", "-export", "-output", str(output), "--", str(path)]
                     with (output / "engine.log").open("wb") as log:
@@ -133,16 +146,23 @@ def recognize(payload: dict) -> dict:
                     score_data = scores[0].read_bytes()
                     parsed, duration = parse_reference(score_data, index, beat_offset, geometry)
                     check_cancelled()
-                    if notation_unavailable is None:
-                        source = {"id": f"source-{index + 1}", "xml": notation_xml(score_data),
-                                  "originalPage": index, "startBeat": beat_offset, "durationBeats": duration}
-                        notation_bytes += len(json.dumps(source, ensure_ascii=False, allow_nan=False).encode("utf-8"))
-                        if notation_bytes > MAX_NOTATION_JSON_BYTES:
-                            notation_unavailable = "结构化谱面超过 15 MB，请分段导入后重新排版。"
-                            notation_sources.clear()
-                        else:
-                            notation_sources.append(source)
+                    if not all("cursor" in ev for ev in parsed["events"]):
+                        raise RecognitionError("谱面与起音位置不完整，请使用原件。")
+                    if b"No timeOffset" in (output / "engine.log").read_bytes():
+                        raise RecognitionError("小节时序不完整，请使用原件。")
+                    # Coordinates alone do not prove that a dense page has no missing notes.
+                    if len(parsed["events"]) > 64:
+                        reviews.add("密集谱面待核对，请检查有无漏音。")
                     engines.add(ENGINE)
+                if notation_unavailable is None:
+                    source = {"id": f"source-{index + 1}", "xml": notation_xml(score_data),
+                              "originalPage": index, "startBeat": beat_offset, "durationBeats": duration}
+                    notation_bytes += len(json.dumps(source, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+                    if notation_bytes > MAX_NOTATION_JSON_BYTES:
+                        notation_unavailable = "结构化谱面超过 15 MB，请分段导入后重新排版。"
+                        notation_sources.clear()
+                    else:
+                        notation_sources.append(source)
             except subprocess.TimeoutExpired as exc:
                 raise RecognitionError(f"第 {index + 1} 页识别超时，请减少图像尺寸或使用 MusicXML。") from exc
             except RecognitionCancelled:
@@ -157,6 +177,19 @@ def recognize(payload: dict) -> dict:
                 raise RecognitionError("谱面音符过多，请分段导入。")
     check_cancelled()
     result = {"reference": reference, "engine": " + ".join(sorted(engines)), "notationSources": notation_sources}
+    if reviews:
+        if not notation_sources and not all(e.get("frets") for e in reference["events"]):
+            raise RecognitionError("无法完整核对识谱结果，请按谱种分开上传。")
+        result.update(reviewRequired=True, reviewReason=" ".join(sorted(reviews)))
+    if any("midi" not in event for event in reference["events"]):
+        # Keep a complete visual sequence, never a playable subset with holes.
+        if not all(event.get("frets") for event in reference["events"]):
+            raise RecognitionError("无法完整核对识谱结果，请按谱种分开上传。")
+        result.pop("reference")
+        reason = next((r for r in reviews if "变调夹" in r), "技法音高不确定，仅可查看弦品。")
+        result.update(reviewRequired=True, reviewReason=reason,
+                      tabPreview=[{key: event[key] for key in ("frets", "techniques", "position", "rhythm") if key in event}
+                                  for event in reference["events"]])
     if notation_unavailable is not None:
         result["notationUnavailable"] = notation_unavailable
     return result
@@ -200,7 +233,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(403, {"error": "仅允许本机随弦页面访问。"})
         if self.path != "/api/health":
             return self.respond(404, {"error": "接口不存在。"})
-        self.respond(200, {"service": "suixian-omr", "ready": ready(), "engine": ENGINE, "busy": JOB_LOCK.locked()})
+        self.respond(200, {"service": "suixian-omr", "ready": ready(), "engine": ENGINE,
+                           "aiReady": local_ai.available(), "busy": JOB_LOCK.locked()})
 
     def do_OPTIONS(self):
         if not self.allowed():
