@@ -6,13 +6,20 @@ import { createDemoScore } from './lib/demo-score';
 import { isPlaybackFile } from './lib/media-file';
 import { readLibrary, removeLibraryScore, saveLibraryScore } from './lib/library';
 import type { LibraryScore } from './lib/library';
-import type { ScoreDocument } from './types';
+import { needsScoreReview, type ScoreDocument } from './types';
 
 function Bracket({ children, className = '', ...props }: React.ButtonHTMLAttributes<HTMLButtonElement>) {
   return <button className={`bracket ${className}`} {...props}><span aria-hidden="true">{'{'}</span><span>{children}</span><span aria-hidden="true">{'}'}</span></button>;
 }
 
 const routeFromHash = () => window.location.hash === '#/library' ? 'library' : 'reader';
+
+async function recognizeDocument(score: ScoreDocument, signal: AbortSignal) {
+  const [{ recognitionPages }, { recognizeScore }] = await Promise.all([import('./lib/import-score'), import('./lib/recognize-score')]);
+  const originals = score.originals?.map(({ blob, name, type }) => new File([blob], name, { type })) ?? [];
+  const pages = await recognitionPages(originals, score.pages, signal);
+  return recognizeScore(pages, signal);
+}
 
 export default function App() {
   const [score, setScore] = useState<ScoreDocument>(createDemoScore);
@@ -22,6 +29,7 @@ export default function App() {
   const [libraryLoading, setLibraryLoading] = useState(true);
   const [activeId, setActiveId] = useState('demo');
   const [deleteId, setDeleteId] = useState<string | null>(null);
+  const deleting = useRef(false);
   const [libraryError, setLibraryError] = useState('');
   const [uploadOpen, setUploadOpen] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -29,6 +37,8 @@ export default function App() {
   const [dragging, setDragging] = useState(false);
   const [scoreFiles, setScoreFiles] = useState<File[]>([]);
   const [audioFile, setAudioFile] = useState<File | null>(null);
+  // A simultaneous recording stays in memory for the current candidate only.
+  const [pendingAudio, setPendingAudio] = useState<File | null>(null);
   const [uploadTarget, setUploadTarget] = useState<'new' | 'audio'>('new');
   const [importStatus, setImportStatus] = useState('');
   const [preparingNotation, setPreparingNotation] = useState(false);
@@ -78,7 +88,7 @@ export default function App() {
   function cancelPreparation() {
     // Once IndexedDB writes begin, keep selection and the saved result together.
     // A ref closes the gap before the "saving" status has rendered.
-    if (preparationSaving.current) return false;
+    if (preparationSaving.current || deleting.current) return false;
     if (preparingNotation) {
       preparationRevision.current++;
       importController.current?.abort();
@@ -86,11 +96,11 @@ export default function App() {
     return true;
   }
   function openUpload() { if (!cancelPreparation()) return; setError(''); setScoreFiles([]); setAudioFile(null); setUploadTarget('new'); setUploadOpen(true); }
-  function openAudioUpload() { if (!cancelPreparation()) return; setError(''); setScoreFiles([]); setAudioFile(null); setUploadTarget('audio'); setUploadOpen(true); }
+  function openAudioUpload() { if (needsScoreReview(score) || !cancelPreparation()) return; setError(''); setScoreFiles([]); setAudioFile(null); setUploadTarget('audio'); setUploadOpen(true); }
   function showReader() { window.location.hash = '/'; setRoute('reader'); }
   function openScore(nextScore: ScoreDocument, id: string) {
     if (!cancelPreparation()) return;
-    if (id !== activeId) { setReaderLocation(undefined); setScore(nextScore); setActiveId(id); setRevision(value => value + 1); }
+    if (id !== activeId) { setPendingAudio(null); setReaderLocation(undefined); setScore(nextScore); setActiveId(id); setRevision(value => value + 1); }
     showReader();
   }
   function selectFiles(files: File[]) {
@@ -109,72 +119,106 @@ export default function App() {
     importController.current = controller;
     try {
       let nextScore: ScoreDocument;
-      if (uploadTarget === 'audio') nextScore = { ...score };
-      else {
+      if (uploadTarget === 'audio') {
+        if (needsScoreReview(score)) throw new Error('请先核对识谱结果。');
+        nextScore = { ...score };
+      } else {
         const { importScore } = await import('./lib/import-score');
-        nextScore = await importScore(scoreFiles);
+        nextScore = await importScore(scoreFiles, controller.signal);
         nextScore.originals = scoreFiles.map(file => ({ name: file.name, type: file.type, blob: file }));
       }
       controller.signal.throwIfAborted();
-      if ((nextScore.kind === 'pdf' || nextScore.kind === 'image') && !nextScore.notation) {
+      if ((nextScore.kind === 'pdf' || nextScore.kind === 'image') && !nextScore.reference) {
         setImportStatus('正在解析谱面…');
         try {
-          const { recognizeScore } = await import('./lib/recognize-score');
-          nextScore = { ...nextScore, ...await recognizeScore(nextScore.pages, controller.signal) };
+          nextScore = { ...nextScore, ...await recognizeDocument(nextScore, controller.signal) };
         } catch (cause) {
           controller.signal.throwIfAborted();
-          if (audioFile) throw cause;
-          nextScore = { ...nextScore, notationError: cause instanceof Error ? cause.message : '暂不能重新排版，已保留原件。' };
+          if (uploadTarget === 'audio') throw cause;
+          const reason = cause instanceof Error ? cause.message : '暂不能重新排版，已保留原件。';
+          nextScore = { ...nextScore, notationError: audioFile ? `${reason} 音频未添加。` : reason };
         }
       }
-      if (audioFile) {
-        if (!nextScore.reference) throw new Error('此谱缺少音符参考，暂不能对齐音频。');
+      const review = needsScoreReview(nextScore);
+      if (review && nextScore.audio) throw new Error('新结果需要核对，请另行导入。已保留原谱和音频。');
+      const audioNotice = audioFile && nextScore.tabPreview ? '音高不确定，音频未添加。' : '';
+      if (audioFile && !review && nextScore.reference) {
         const { importAudio } = await import('./lib/import-audio');
-        nextScore = { ...nextScore, audio: await importAudio(audioFile, nextScore.reference!, nextScore.pages.length, setImportStatus, controller.signal) };
+        nextScore = { ...nextScore, audio: await importAudio(audioFile, nextScore.reference, nextScore.pages.length, setImportStatus, controller.signal) };
+      } else if (audioFile && !nextScore.reference && !nextScore.tabPreview && uploadTarget === 'audio') {
+        throw new Error('此谱缺少音符参考，暂不能对齐音频。');
       }
       controller.signal.throwIfAborted();
       setImportStatus('正在保存…');
       try {
         const existing = uploadTarget === 'audio' ? library.find(item => item.id === activeId) : undefined;
         const record = await saveLibraryScore(nextScore, existing);
-        setLibrary(current => [record, ...current.filter(item => item.id !== record.id)]); setActiveId(record.id); setLibraryError('');
+        setLibrary(current => [record, ...current.filter(item => item.id !== record.id)]); setActiveId(record.id); setLibraryError(audioNotice);
       } catch {
-        setActiveId(`session-${Date.now()}`); setLibraryError('谱子已打开，未能保存到谱库。');
+        setActiveId(`session-${Date.now()}`); setLibraryError(audioNotice + '谱子已打开，未能保存到谱库。');
       }
+      setPendingAudio(review && nextScore.reference ? audioFile : null);
+      setAudioFile(null); setScoreFiles([]);
       setReaderLocation(undefined); setScore(nextScore); setRevision(value => value + 1); setUploadOpen(false); showReader();
     } catch (err) { if (!controller.signal.aborted) setError(err instanceof Error ? err.message : '这份谱子暂时无法打开。'); }
     finally { importController.current = null; importLock.current = false; setLoading(false); setImportStatus(''); if (inputRef.current) inputRef.current.value = ''; if (audioInputRef.current) audioInputRef.current.value = ''; }
   }
-  async function prepareCurrentNotation(location: ReaderLocation) {
-    if (importLock.current) return;
+  async function prepareCurrentNotation(location: ReaderLocation, confirm = false) {
+    if (importLock.current || deleting.current) return;
+    if (confirm && (!needsScoreReview(score) || !score.reference || score.tabPreview)) return;
     importLock.current = true;
     const controller = new AbortController();
     const token = ++preparationRevision.current;
     importController.current = controller;
-    setPreparingNotation(true); setImportStatus('正在解析谱面…');
+    setPreparingNotation(true); setImportStatus(confirm ? '正在确认…' : '正在解析谱面…');
     try {
-      const { recognizeScore } = await import('./lib/recognize-score');
-      const result = await recognizeScore(score.pages, controller.signal);
+      let nextScore: ScoreDocument = confirm
+        ? { ...score, reviewRequired: false, reviewReason: undefined }
+        : { ...score, ...await recognizeDocument(score, controller.signal) };
       controller.signal.throwIfAborted();
-      let nextScore: ScoreDocument = { ...score, ...result };
+      const review = needsScoreReview(nextScore);
+      const separateCandidate = review && !!score.audio;
+      let deferred = nextScore.tabPreview ? null : pendingAudio;
+      let audioError = pendingAudio && nextScore.tabPreview ? '音高不确定，音频未添加。' : '';
+      if (separateCandidate) {
+        // Do not replace the working score or give its old anchors to a new candidate.
+        if (nextScore.reference) {
+          const { audioSourceFile } = await import('./lib/import-audio');
+          deferred = audioSourceFile(score.audio!);
+        }
+        nextScore = { ...nextScore, audio: undefined };
+      }
       // A fresh recognition can change musical events. Re-match saved audio rather than
       // attaching the old recording timeline to a different score by array index.
-      if (score.audio) {
+      if (!review && nextScore.reference && ((!confirm && score.audio) || pendingAudio)) {
         const { importAudio, audioSourceFile } = await import('./lib/import-audio');
-        const file = audioSourceFile(score.audio);
-        nextScore = { ...nextScore, audio: await importAudio(file, result.reference, nextScore.pages.length, setImportStatus, controller.signal) };
+        const file = pendingAudio ?? audioSourceFile(score.audio!);
+        try {
+          const audio = await importAudio(file, nextScore.reference, nextScore.pages.length, setImportStatus, controller.signal);
+          nextScore = { ...nextScore, audio };
+        } catch (cause) {
+          if (!pendingAudio || controller.signal.aborted) throw cause;
+          audioError = cause instanceof Error ? cause.message : '音频未能对齐，请重新添加。';
+        }
       }
       controller.signal.throwIfAborted();
       preparationSaving.current = true;
       setImportStatus('正在保存…');
       try {
-        const record = await saveLibraryScore(nextScore, library.find(item => item.id === activeId));
+        const existing = separateCandidate ? undefined : library.find(item => item.id === activeId);
+        const record = await saveLibraryScore(nextScore, existing);
         if (controller.signal.aborted || token !== preparationRevision.current) return;
         setLibrary(current => [record, ...current.filter(item => item.id !== record.id)]);
-        setActiveId(record.id); setLibraryError('');
-      } catch { if (!controller.signal.aborted) setLibraryError('谱子已打开，未能保存到谱库。'); }
+        setActiveId(record.id); setLibraryError(separateCandidate ? '识别结果已另存，原谱及音频已保留。' : audioError);
+      } catch {
+        if (controller.signal.aborted) return;
+        setActiveId(`session-${Date.now()}`);
+        setLibraryError('谱子已打开，未能保存到谱库。');
+      }
       if (controller.signal.aborted || token !== preparationRevision.current) return;
-      setReaderLocation(location); setScore(nextScore); setRevision(value => value + 1);
+      setPendingAudio(review ? deferred : null);
+      setReaderLocation(separateCandidate || (pendingAudio && nextScore.audio) ? undefined : location);
+      setScore(nextScore); setRevision(value => value + 1);
     } catch (cause) {
       if (!controller.signal.aborted) setLibraryError(cause instanceof Error ? cause.message : '解析失败，已保留原谱。');
     } finally {
@@ -185,11 +229,19 @@ export default function App() {
   }
   function resetDemo() { openScore(createDemoScore(), 'demo'); }
   async function deleteScore(id: string) {
-    if (preparationSaving.current) return;
+    if (preparationSaving.current || deleting.current) return;
     if (deleteId !== id) { setDeleteId(id); return; }
     if (id === activeId) cancelPreparation();
-    try { await removeLibraryScore(id); setLibrary(current => current.filter(item => item.id !== id)); setLibraryError(''); }
+    deleting.current = true;
+    try {
+      await removeLibraryScore(id);
+      setLibrary(current => current.filter(item => item.id !== id)); setLibraryError('');
+      if (id === activeId) {
+        setPendingAudio(null); setReaderLocation(undefined); setScore(createDemoScore()); setActiveId('demo'); setRevision(value => value + 1);
+      }
+    }
     catch { setLibraryError('未能删除，请重试。'); }
+    deleting.current = false;
     setDeleteId(null);
   }
   const demo = useMemo(createDemoScore, []);
@@ -212,6 +264,7 @@ export default function App() {
       <div id="reader-content" className="reader-page" hidden={route !== 'reader'}>
         <ScoreReader key={revision} document={score} storageKey={activeId} onUpload={openUpload} onAttachAudio={openAudioUpload} onReset={resetDemo}
           initialLocation={readerLocation}
+          pendingAudioName={pendingAudio?.name} onConfirmReview={location => void prepareCurrentNotation(location, true)}
           onPrepareNotation={score.kind === 'pdf' || score.kind === 'image' ? location => void prepareCurrentNotation(location) : undefined}
           preparingNotation={preparingNotation} prepareStatus={importStatus} onCancelPreparation={cancelPreparation}
           active={route === 'reader' && !uploadOpen && !preparingNotation}/>
@@ -220,9 +273,9 @@ export default function App() {
         <header className="library-heading"><div><span className="library-kicker">Collection</span><h1 id="library-title">谱库<span className="library-count">{String(entries.length).padStart(2, '0')}</span></h1></div><span className="library-location"><span className="local-dot"/>本机保存</span></header>
         <div className="score-grid">
           {entries.map((entry, index) => <article className={`score-card ${entry.id === activeId ? 'is-current' : ''}`} key={entry.id} style={{ '--card-index': index } as React.CSSProperties}>
-            <button type="button" className="score-card-open" onClick={() => openScore(entry.document, entry.id)} aria-label={`打开${entry.document.name}`}>
+            <button type="button" className="score-card-open" onClick={() => openScore(entry.document, entry.id)} aria-label={`打开${entry.document.name}${entry.document.tabPreview ? '，仅预览' : needsScoreReview(entry.document) ? '，待核对' : ''}`}>
               <span className="score-cover"><span className="cover-page-back"/><img src={entry.document.pages[0].src} alt="" loading="lazy"/><span className="cover-open"><MusicIcon name="next" size={26}/></span>{entry.id === activeId && <span className="current-marker"><MusicIcon name="check" size={12}/>当前</span>}</span>
-              <span className="score-card-info"><strong title={entry.document.name}>{entry.document.name}</strong><span>{entry.document.pages.length} 页<span className="metadata-dot">·</span>{entry.document.kind === 'demo' ? '示例' : entry.document.kind === 'image' ? '图片' : entry.document.kind.toUpperCase()}{entry.document.audio && <><span className="metadata-dot">·</span>{entry.document.audio.kind === 'midi' ? 'MIDI 同步' : '音频同步'}</>}</span></span>
+              <span className="score-card-info"><strong title={entry.document.name}>{entry.document.name}</strong><span>{entry.document.pages.length} 页<span className="metadata-dot">·</span>{entry.document.kind === 'demo' ? '示例' : entry.document.kind === 'image' ? '图片' : entry.document.kind.toUpperCase()}{needsScoreReview(entry.document) ? <><span className="metadata-dot">·</span>{entry.document.tabPreview ? '仅预览' : '待核对'}</> : entry.document.audio && <><span className="metadata-dot">·</span>{entry.document.audio.kind === 'midi' ? 'MIDI 同步' : '音频同步'}</>}</span></span>
             </button>
             {entry.id !== 'demo' && <div className="score-card-actions">{deleteId === entry.id ? <><button type="button" className="delete-confirm" onClick={() => void deleteScore(entry.id)}>删除</button><button type="button" className="delete-cancel" onClick={() => setDeleteId(null)}>取消</button></> : <button type="button" className="delete-button" onClick={() => void deleteScore(entry.id)} aria-label={`删除${entry.document.name}`} title="删除"><MusicIcon name="trash" size={17}/></button>}</div>}
           </article>)}

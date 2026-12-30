@@ -75,7 +75,7 @@ class NotationXMLTests(unittest.TestCase):
 
 
 class NotationServiceTests(unittest.TestCase):
-    def recognize_mock_pages(self, data, tab_results=None, cancel_after_engine=False):
+    def recognize_mock_pages(self, data, tab_results=None, cancel_after_engine=False, geometry=True, bad_time=False):
         workspaces = []
 
         def decode(_page, target):
@@ -87,12 +87,26 @@ class NotationServiceTests(unittest.TestCase):
             output = Path(command[command.index("-output") + 1])
             index = int(output.name.split("-")[1])
             (output / "score.mxl").write_bytes(mxl(data[index]))
+            if geometry:
+                (output / "score.omr").touch()
+            if bad_time:
+                _kwargs["stdout"].write(b"MeasureRhythm No timeOffset")
             if cancel_after_engine:
                 REQUEST.disconnected = lambda: True
             return subprocess.CompletedProcess(command, 0)
 
         try:
-            with patch("omr_service.ready", return_value=True), patch("omr_service.decode_page", side_effect=decode), patch("omr_service.run_local", side_effect=run), patch("tab_ocr.recognize_tab", side_effect=tab_results or [None] * len(data)):
+            def cursors(_, dims):
+                length = parse_reference(data[cursors.index])[1]
+                cursors.index += 1
+                return [{"duration": length, "expected": length, "cursors": {
+                    i: {"x": .1 + .2*i, "y": .1, "height": .2, "system": 0} for i in range(3)}}]
+            cursors.index = 0
+            with (patch("omr_service.ready", return_value=True), patch("local_ai.analyze", return_value=None),
+                  patch("omr_service.read_cursor_geometry", side_effect=cursors),
+                  patch("omr_service.image_dimensions", return_value=(500, 500)),
+                  patch("omr_service.decode_page", side_effect=decode), patch("omr_service.run_local", side_effect=run),
+                  patch("tab_ocr.recognize_tab", side_effect=tab_results or [None] * len(data))):
                 return recognize({"pages": [{}] * len(data)})
         finally:
             REQUEST.disconnected = None
@@ -109,7 +123,14 @@ class NotationServiceTests(unittest.TestCase):
         for source in sources:
             reference, duration = parse_reference(source["xml"].encode(), source["originalPage"], source["startBeat"])
             self.assertEqual(duration, source["durationBeats"])
-            self.assertTrue(all(event in result["reference"]["events"] for event in reference["events"]))
+            self.assertTrue(all(event in [{k: v for k, v in e.items() if k != "cursor"}
+                                          for e in result["reference"]["events"]] for event in reference["events"]))
+
+    def test_missing_geometry_or_missing_time_offset_blocks_following(self):
+        with self.assertRaisesRegex(RecognitionError, "位置不完整"):
+            self.recognize_mock_pages([source_xml()], geometry=False)
+        with self.assertRaisesRegex(RecognitionError, "时序不完整"):
+            self.recognize_mock_pages([source_xml()], bad_time=True)
 
     def test_tab_ordinal_reference_is_never_presented_as_measured_notation(self):
         reference = {"events": [{"midi": [64], "beat": 4, "durationBeats": 1, "position": 1}]}

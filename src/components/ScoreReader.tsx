@@ -6,7 +6,7 @@ import { usePageGestures } from '../hooks/usePageGestures';
 import { useAudioPlayback } from '../hooks/useAudioPlayback';
 import { useNotationView } from '../hooks/useNotationView';
 import { mapReadingPosition } from '../lib/notation-alignment';
-import type { ScoreDocument } from '../types';
+import { formatTabFret, formatTabRhythm, needsScoreReview, type ScoreDocument } from '../types';
 import { PAGE_GAP, followingTrackOffset, pageOpacity, readerGeometry, readingState } from '../lib/transition';
 import { audioPositionAtTime, audioTimeAtPosition } from '../lib/audio-alignment';
 import { audioBufferState } from '../lib/audio-buffer';
@@ -23,6 +23,8 @@ interface ScoreReaderProps {
   active?: boolean;
   storageKey?: string;
   onPrepareNotation?: (location: ReaderLocation) => void;
+  onConfirmReview?: (location: ReaderLocation) => void;
+  pendingAudioName?: string;
   preparingNotation?: boolean;
   prepareStatus?: string;
   onCancelPreparation?: () => void;
@@ -53,10 +55,22 @@ function useReducedMotion() {
 }
 
 export default function ScoreReader({ document: sourceDocument, onUpload, onReset, onAttachAudio, active = true,
-  storageKey = 'current', onPrepareNotation, preparingNotation = false, prepareStatus, onCancelPreparation, initialLocation }: ScoreReaderProps) {
+  storageKey = 'current', onPrepareNotation, onConfirmReview, pendingAudioName, preparingNotation = false, prepareStatus, onCancelPreparation, initialLocation }: ScoreReaderProps) {
   const [viewportSize, setViewportSize] = useState({ width: 900, maxHeight: 440 });
   const view = useNotationView(sourceDocument, storageKey, viewportSize.width);
   const document = view.document;
+  const review = needsScoreReview(sourceDocument);
+  const previewOnly = !!sourceDocument.tabPreview;
+  const [showFrets, setShowFrets] = useState(false);
+  const [previewed, setPreviewed] = useState(false);
+  const fretColumns = useMemo(() => {
+    const events = sourceDocument.tabPreview ?? sourceDocument.reference?.events;
+    return events?.length && events.every(event => event.frets?.length) ? events : null;
+  }, [sourceDocument]);
+  useEffect(() => {
+    if (view.error) setPreviewed(false);
+    else if ((view.reflow && !view.loading) || showFrets) setPreviewed(true);
+  }, [view.error, view.reflow, view.loading, showFrets]);
   const pageCount = document.pages.length;
   const [sourcePosition, setPosition] = useState(initialLocation?.position ?? 0);
   const manualPosition = view.reflow && sourceDocument.reference && document.reference
@@ -69,39 +83,41 @@ export default function ScoreReader({ document: sourceDocument, onUpload, onRese
   const audio = useAudioPlayback(sourceDocument.audio, active);
   const { pause: pauseAudio, play: playAudio, seek: seekAudio } = audio;
   const audioMode = mode === 'audio' && !!document.audio;
-  const position = audioMode && document.audio
+  // Archived recordings can still be played, but unreviewed notes must never turn pages.
+  const synced = audioMode && !review;
+  const position = synced && document.audio
     ? audioPositionAtTime(document.audio.alignment, audio.time, audio.duration, pageCount)
     : manualPosition;
   const transportActive = audioMode && audio.playing;
-  const following = useScoreFollowing(sourceDocument.reference);
+  const following = useScoreFollowing(review ? undefined : sourceDocument.reference);
   const { stop: stopFollowing, seek: seekFollowing } = following;
   const listening = following.status === 'listening' || following.status === 'requesting';
   const viewport = useRef<HTMLDivElement>(null);
   const stage = useRef<HTMLDivElement>(null);
   const reducedMotion = useReducedMotion();
-  const cursorTimeline = useMemo(() => document.audio
+  const cursorTimeline = useMemo(() => !review && document.audio
     ? buildCursorTimeline(document.reference, document.audio.alignment, pageCount) : null,
-  [document.reference, document.audio, pageCount]);
+  [review, document.reference, document.audio, pageCount]);
   const cursorAvailable = !!cursorTimeline?.points.some(point => point.cursor);
   const audioLocation = audioMode && cursorTimeline ? audioCursorAtTime(cursorTimeline, audio.time) : null;
   const cursor = cursorEnabled ? audioLocation : null;
   const followedEvent = view.reflow && listening ? document.reference?.events[following.result.eventIndex] : undefined;
   const visibleStaff = audioLocation ?? (followedEvent?.cursor ? { ...followedEvent.cursor, page: Math.floor(followedEvent.position) } : null);
   // Audio buffering is scheduled around matched page times, never inferred row coordinates.
-  const audioBuffer = audioMode && document.audio
+  const audioBuffer = synced && document.audio
     ? audioBufferState(document.audio.alignment, audio.time, audio.duration, pageCount, bufferLead, skipBufferBoundary)
     : null;
   // Microphone OMR still lacks reliable row coordinates or a future audio clock.
   const pageOnly = !view.reflow && (document.kind === 'pdf' || document.kind === 'image');
   const reading = readingState(position, pageCount);
-  const state = audioMode
+  const state = synced
     ? { ...reading, phase: audioBuffer ? 'buffer' as const : reading.phase === 'complete' ? 'complete' as const : 'reading' as const }
     : pageOnly && reading.phase === 'buffer' ? { ...reading, phase: 'reading' as const } : reading;
   const transportComplete = audio.duration > 0 && audio.time >= audio.duration;
   const maxWidth = Math.max(...document.pages.map(page => page.width), 1);
   const maxHeight = Math.max(...document.pages.map(page => page.height), 1);
   const { scale, leafHeight, topInset, stride, viewportHeight } = readerGeometry(viewportSize.width, viewportSize.maxHeight, maxWidth, maxHeight);
-  const baseOffset = audioMode ? (audioBuffer?.offsetPages ?? state.pageIndex) * stride
+  const baseOffset = synced ? (audioBuffer?.offsetPages ?? state.pageIndex) * stride
     : pageOnly ? state.pageIndex * stride : followingTrackOffset(position, pageCount, stride);
   const cursorPage = visibleStaff ? document.pages[visibleStaff.page] : undefined;
   const cursorTop = visibleStaff && cursorPage ? topInset + visibleStaff.page * stride + (leafHeight - cursorPage.height * scale) / 2 + visibleStaff.y * cursorPage.height * scale : 0;
@@ -136,7 +152,7 @@ export default function ScoreReader({ document: sourceDocument, onUpload, onRese
   const audioLabel = audio.error ? '播放失败' : audioBuffer
     ? audio.time < audioBuffer.boundaryTime ? '提前预览' : '保留前页'
     : state.phase === 'complete' ? '已完成' : !audio.playing ? '已暂停' : phaseLabel;
-  const followLabel = !document.reference ? '此谱暂不支持跟随'
+  const followLabel = previewOnly ? '仅预览' : review ? '待核对' : !document.reference ? '此谱暂不支持跟随'
     : following.status === 'requesting' ? '等待授权'
     : following.status === 'error' ? following.error
     : following.result.state === 'complete' ? '已完成'
@@ -227,15 +243,15 @@ export default function ScoreReader({ document: sourceDocument, onUpload, onRese
     if (audioMode && audio.playing) pauseAudio();
     else {
       if (!audioMode || audio.time >= audio.duration) setSkipBufferBoundary(undefined);
-      if (!audioMode) seekAudio(audioTimeAtPosition(document.audio.alignment, position, audio.duration, pageCount));
+      if (!audioMode && !review) seekAudio(audioTimeAtPosition(document.audio.alignment, position, audio.duration, pageCount));
       ensureStageVisible();
       void playAudio();
     }
-  }, [active, document.audio, audioMode, audio.playing, audio.time, audio.duration, position, pageCount, ensureStageVisible, stopFollowing, pauseAudio, seekAudio, playAudio]);
+  }, [active, document.audio, audioMode, review, audio.playing, audio.time, audio.duration, position, pageCount, ensureStageVisible, stopFollowing, pauseAudio, seekAudio, playAudio]);
 
   const goTo = useCallback((value: number) => {
     const target = Math.max(0, Math.min(value, pageCount));
-    if (audioMode && document.audio) {
+    if (synced && document.audio) {
       // Explicit page navigation opens that page fully; its outgoing buffer still works.
       setSkipBufferBoundary(Math.floor(target));
       seekAudio(audioTimeAtPosition(document.audio.alignment, target, audio.duration, pageCount));
@@ -246,7 +262,7 @@ export default function ScoreReader({ document: sourceDocument, onUpload, onRese
     if (original === null) return;
     setPosition(original);
     seekFollowing(original);
-  }, [audioMode, document.audio, document.reference, audio.duration, pageCount, seekAudio, seekFollowing, view.reflow, sourceDocument]);
+  }, [synced, document.audio, document.reference, audio.duration, pageCount, seekAudio, seekFollowing, view.reflow, sourceDocument]);
 
   // Holding the score pauses the active clock; only an active, visible reader resumes.
   usePageGestures(viewport, {
@@ -280,7 +296,7 @@ export default function ScoreReader({ document: sourceDocument, onUpload, onRese
       if (event.altKey || event.ctrlKey || event.metaKey || event.repeat) return;
       if (globalThis.document.querySelector('dialog[open]')) return;
       const element = event.target instanceof HTMLElement ? event.target : null;
-      if (element?.closest('button, input, textarea, select, a, [contenteditable="true"], [role="button"]')) return;
+      if (element?.closest('button, input, textarea, select, a, [contenteditable="true"], [role="button"], .reader-fret-columns')) return;
       if (event.code === 'Space' && document.audio) {
         event.preventDefault();
         togglePlay();
@@ -297,7 +313,7 @@ export default function ScoreReader({ document: sourceDocument, onUpload, onRese
   }, [togglePlay, previousPage, nextPage, state.hasNext, active, document.audio]);
 
   const previewBuffer = () => {
-    if (!active || !document.audio) return;
+    if (!active || review || !document.audio) return;
     resumeAfterGesture.current = false;
     pauseAudio();
     stopFollowing();
@@ -311,7 +327,7 @@ export default function ScoreReader({ document: sourceDocument, onUpload, onRese
   };
 
   const toggleFollowing = () => {
-    if (!active || !document.reference) return;
+    if (!active || review || !document.reference) return;
     resumeAfterGesture.current = false;
     pauseAudio();
     setMode('follow');
@@ -326,37 +342,56 @@ export default function ScoreReader({ document: sourceDocument, onUpload, onRese
     }
   };
 
+  const location = { position: sourcePosition, audioTime: audio.time, mode };
   return (
     <section className="score-reader" aria-label="乐谱阅读器" data-view={view.reflow ? 'reflow' : 'original'} data-phase={state.phase} data-mode={mode} data-buffer={audioBuffer?.phase} data-buffer-pages={audioBuffer ? `${audioBuffer.fromPage + 1},${audioBuffer.toPage + 1}` : undefined} data-position={position.toFixed(4)} data-page={state.pageIndex + 1} data-playing={transportActive}>
       <header className="reader-heading">
         <div className="reader-document">
           <h2 title={document.name}>{document.name}</h2>
+          {sourceDocument.engine && <p className="reader-engine">{sourceDocument.engine}</p>}
+          {pendingAudioName && <p className="reader-audio-name" title={pendingAudioName}>本次待对齐 · {pendingAudioName}</p>}
           {document.audio && <p className="reader-audio-name" title={document.audio.name}>{document.audio.name}{document.audio.kind === 'midi' && ' · 合成音色'}</p>}
         </div>
         <div className="reader-heading-actions">
-          {onAttachAudio && <button type="button" className="reader-bracket reader-upload" onClick={onAttachAudio}><span className="reader-bracket-label">{document.audio ? '更换音频' : '添加音频'}</span></button>}
+          {onAttachAudio && <button type="button" className="reader-bracket reader-upload" disabled={review || preparingNotation} onClick={onAttachAudio}><span className="reader-bracket-label">{document.audio ? '更换音频' : '添加音频'}</span></button>}
           <button type="button" className="reader-bracket reader-upload" onClick={onUpload} aria-label="换一份谱"><span className="reader-bracket-label"><MusicIcon name="upload" size={16} />换一份谱</span></button>
         </div>
       </header>
 
       <div className="reader-view-bar">
         <div className="reader-view-switch" role="group" aria-label="谱面显示方式">
-          <button type="button" aria-pressed={view.requestedView === 'reflow'} disabled={!sourceDocument.notation || preparingNotation}
+          <button type="button" aria-pressed={view.requestedView === 'reflow'} disabled={previewOnly || !sourceDocument.notation || preparingNotation}
             onClick={() => view.setView('reflow')}>重新排版</button>
           <button type="button" aria-pressed={view.requestedView === 'original'} disabled={preparingNotation}
             onClick={() => view.setView('original')}>{sourceDocument.kind === 'pdf' || sourceDocument.kind === 'image' ? '原件' : '导入版'}</button>
+          {fretColumns && <button type="button" aria-expanded={showFrets} aria-controls="reader-fret-columns" disabled={preparingNotation}
+            onClick={() => setShowFrets(value => !value)}>{showFrets ? '收起弦品' : '查看弦品'}</button>}
         </div>
         {preparingNotation ? <div className="reader-parse-state"><span role="status">{prepareStatus}</span>{prepareStatus !== '正在保存…' && <button type="button" onClick={onCancelPreparation}>取消</button>}</div>
           : view.loading ? <span className="reader-layout-status" role="status">正在排版…</span>
-          : !sourceDocument.notation && onPrepareNotation ? <button type="button" className="reader-bracket" onClick={() => onPrepareNotation({ position: sourcePosition, audioTime: audio.time, mode })}><span className="reader-bracket-label">解析谱面</span></button> : null}
+          : (!sourceDocument.notation || view.error) && onPrepareNotation ? <button type="button" className="reader-bracket" onClick={() => onPrepareNotation(location)}><span className="reader-bracket-label">解析谱面</span></button> : null}
       </div>
+      {review && <div className="reader-review">
+        <span role="status">{sourceDocument.reviewReason || (fretColumns ? '请对照原件核对弦品。' : sourceDocument.notation ? '请对照原件核对重新排版结果。' : '缺少核对依据，请重新解析谱面。')}</span>
+        {!previewOnly && sourceDocument.reference && onConfirmReview && (fretColumns || sourceDocument.notation) &&
+          <button type="button" className="reader-bracket" disabled={!active || !previewed || view.loading || !!view.error || preparingNotation}
+            onClick={() => onConfirmReview(location)}><span className="reader-bracket-label">{pendingAudioName ? '已核对，开始对齐' : '已核对'}</span></button>}
+      </div>}
+      {showFrets && fretColumns && <ol id="reader-fret-columns" className="reader-fret-columns" aria-label="按谱面顺序排列的弦品" tabIndex={0}>
+        {fretColumns.map((event, index) => <li key={index}>
+          <span>{sourceDocument.pages.length > 1 && `第${Math.floor(event.position) + 1}页 · `}{index + 1}列
+            <small>{event.rhythm ? formatTabRhythm(event.rhythm) : '间隔未确认'}</small>
+          </span>
+          {event.frets!.map(([string, fret]) => formatTabFret(string, fret, event.techniques)).join(' · ')}
+        </li>)}
+      </ol>}
       {(view.error || sourceDocument.notationError) && <p className="reader-notation-message" role="status">{view.error || sourceDocument.notationError}</p>}
       {!sourceDocument.notation && !onPrepareNotation && sourceDocument.kind === 'musicxml' && <p className="reader-notation-message">重新导入 MusicXML 后可使用重新排版。</p>}
 
       <div className="reader-stage" ref={stage}>
         <div className="reader-stage-bar">
-          <span className="reader-mode"><span aria-hidden="true" />{audioMode ? document.audio?.kind === 'midi' ? 'MIDI 同步' : '音频同步' : '听音跟随'}</span>
-          <span className="reader-status" aria-live="polite" aria-atomic="true"><span className={`reader-status-dot ${state.phase === 'buffer' ? 'is-buffer' : ''}`} aria-hidden="true" />{audioMode ? audioLabel : followLabel}</span>
+          <span className="reader-mode"><span aria-hidden="true" />{review ? '手动翻页' : audioMode ? document.audio?.kind === 'midi' ? 'MIDI 同步' : '音频同步' : '听音跟随'}</span>
+          <span className="reader-status" aria-live="polite" aria-atomic="true"><span className={`reader-status-dot ${state.phase === 'buffer' ? 'is-buffer' : ''}`} aria-hidden="true" />{synced ? audioLabel : followLabel}</span>
         </div>
         <div className="reader-viewport" ref={viewport} style={{ height: viewportHeight }} aria-label={audioBuffer ? `跨页缓冲，第 ${audioBuffer.fromPage + 1} 页与第 ${audioBuffer.toPage + 1} 页，共 ${pageCount} 页` : `乐谱第 ${state.pageIndex + 1} 页，共 ${pageCount} 页`}>
           <div className="reader-track" ref={track} style={{ top: topInset, gap: PAGE_GAP }}>
@@ -379,7 +414,7 @@ export default function ScoreReader({ document: sourceDocument, onUpload, onRese
 
       <div className="reader-controls">
         <div className="reader-transport">
-          <button type="button" className={`reader-follow ${listening ? 'is-active' : ''} ${following.status === 'requesting' ? 'is-requesting' : ''}`} onClick={toggleFollowing} disabled={!document.reference} aria-pressed={listening} title={document.reference ? undefined : '此谱暂不支持跟随'}>
+          <button type="button" className={`reader-follow ${listening ? 'is-active' : ''} ${following.status === 'requesting' ? 'is-requesting' : ''}`} onClick={toggleFollowing} disabled={review || !document.reference || preparingNotation} aria-pressed={listening} title={previewOnly ? '音高不确定，仅可查看弦品' : review ? '请先核对识谱结果' : document.reference ? undefined : '此谱暂不支持跟随'}>
             <MusicIcon name="mic" size={17} /><span>{following.status === 'requesting' ? '取消授权' : listening ? '停止跟随' : '听音跟随'}</span>
           </button>
           {document.audio && <button type="button" className="reader-play" onClick={togglePlay} aria-label={`${transportComplete ? '重新播放' : transportActive ? '暂停' : '播放'}音频`}>
@@ -391,7 +426,7 @@ export default function ScoreReader({ document: sourceDocument, onUpload, onRese
             <button type="button" className="reader-icon-button" onClick={nextPage} disabled={!state.hasNext} aria-label="下一页" title="下一页 · →"><MusicIcon name="next" size={21} /></button>
           </div>
         </div>
-        {document.audio && <div className="reader-buffer-controls">
+        {document.audio && !review && <div className="reader-buffer-controls">
           <button type="button" className="reader-cursor-toggle" aria-label="显示播放光标" aria-pressed={cursorEnabled && cursorAvailable} disabled={!cursorAvailable}
             title={cursorAvailable ? undefined : '此谱缺少音符坐标，请重新导入谱子与音频'} onClick={() => setCursorEnabled(value => !value)}><span aria-hidden="true" />光标</button>
           {pageCount > 1 && <label className="reader-buffer-setting"><span>缓冲</span><select aria-label="提前预览时间" value={bufferLead} onChange={event => {
@@ -406,7 +441,7 @@ export default function ScoreReader({ document: sourceDocument, onUpload, onRese
       {audioMode && document.audio && <div className="reader-progress-row reader-audio-progress">
         <span className="reader-progress-label reader-time">{formatTime(audio.time)}</span>
         <span className="reader-progress-track">
-          {Array.from({ length: pageCount - 1 }, (_, index) => {
+          {!review && Array.from({ length: pageCount - 1 }, (_, index) => {
             const time = audioTimeAtPosition(document.audio!.alignment, index + 1, audio.duration, pageCount);
             return <span key={index} className={`reader-progress-tick ${audio.time >= time ? 'is-passed' : ''}`} style={{ left: `${time / Math.max(audio.duration, 1) * 100}%` }} aria-hidden="true" />;
           })}
