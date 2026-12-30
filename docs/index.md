@@ -10,12 +10,24 @@
 6. [MIDI 文件](research/midi.md)：本地合成、音符对齐与测试样例。
 7. [参考站分析](research/reference.md)：公开源码、视觉和动效证据。
 8. [项目约定](../AGENTS.md)：工作流程、文案与文档维护。
+9. [本机识谱前后对比](../specs/001-local-omr/results.md)和[逐份记录](../specs/001-local-omr/comparison.csv)。
+10. [吉他六线谱独立测试](../specs/002-guitar-tab/results.md)和[逐图明细](../specs/002-guitar-tab/comparison.csv)。
+11. [指弹休止与节奏](../specs/003-tab-rhythm/results.md)及[逐图明细](../specs/003-tab-rhythm/comparison.csv)。
+12. [双声部对齐实测](../specs/004-align-voices/results.md)与[跨来源指弹验证](../specs/005-tab-layout/results.md)。
+13. [复杂指弹多声部节奏](../specs/006-poly-rhythm/results.md)与[逐图记录](../specs/006-poly-rhythm/comparison.csv)。
 
 ## 目录结构
 ```text
 suixian/
 ├── README.md                    启动、MIDI 试用与验证入口
 ├── AGENTS.md                    工作约定
+├── .agents/skills/              GitHub Spec Kit 的 Codex 集成
+├── .specify/                    项目原则、模板、工作流、脚本与集成清单
+├── specs/001-local-omr/         需求、计划、检查表、契约、实测和复核脚本
+├── specs/002-guitar-tab/        指弹、技法、照片、受控对照报告与 verify.py
+├── specs/003-tab-rhythm/       休止、符尾、声部间隔、跨来源评测、CSV 与 verify.py
+├── specs/004-align-voices/、specs/005-tab-layout/   声部、指法与共同休止验证
+├── specs/006-poly-rhythm/      多声部间隔、三连音、六连音、明细与 verify.py
 ├── .codegraph/                  本地结构索引
 ├── package.json                 依赖和命令
 ├── index.html                   页面入口
@@ -41,6 +53,8 @@ suixian/
 │       ├── import-score.ts      本地导入入口、PDF / 图片
 │       ├── library.ts           IndexedDB 谱库
 │       ├── recognize-score.ts   本机识谱请求、取消与结果校验
+│       ├── import-score.test.ts  JPEG 方向、像素上限、识别分辨率与取消
+│       ├── recognize-score.test.ts  候选、审核状态及弦品校验
 │       ├── notation.ts          完整 MusicXML、稳定 ID 与语义索引
 │       ├── notation-layout.ts   实际谱行几何与音符位置映射
 │       ├── notation-render.ts   本地 SVG 排版与完整谱行组页
@@ -82,6 +96,7 @@ suixian/
 ├── scripts/
 │   ├── dev.mjs                 前端与本机识谱进程管理
 │   ├── setup-omr.py            下载并校验本地识谱引擎
+│   ├── setup-ai.py             安装本机模型、权重和隔离运行环境
 │   ├── create-midi-fixture.mjs   配套 MIDI、变速与异常输入样本
 │   ├── create-audio-fixture.mjs  可变速度 TAB 合成录音
 │   ├── create-omr-audio-fixture.mjs  独立按印刷谱合成的验证录音
@@ -94,11 +109,27 @@ suixian/
 │   ├── musicxml_reference.py    OMR 音符解析、原始页序与声部合并
 │   ├── omr_geometry.py          原图音符边界、谱行与节奏槽坐标
 │   ├── tab_ocr.py               标准六线谱品位数字 OCR
+│   ├── tab_vision.py            版面分组、弦品与和弦列
+│   ├── tab_rhythm.py            跨弦符号、声部时值、休止和连音组
+│   ├── tab_staff.py             混排谱的五线谱时值校验
+│   ├── tab_voices.py、tab_meter.py、tab_layout.py    声部、连音、休止与行首字形
+│   ├── tab_photo.py             本机透视与光照校正
+│   ├── tab_techniques.py        逐弦符号检测与对照
+│   ├── local_ai.py              本机引擎选择与核对状态
+│   ├── ai_worker.py             离线页面分类与推理子进程
+│   ├── ai_score.py              分谱、节拍校验及 MusicXML 转换
+│   ├── test_ai_score.py         分谱语义校验
+│   ├── test_tab_vision.py       弦号、品位、路由与回退测试
+│   ├── test_tab_rhythm.py       休止、符尾、三连音与间隔导入回归
+│   ├── test_tab_staff.py、test_tab_voices.py、test_tab_layout.py    混排回归
+│   ├── test_tab_photo.py        几何与误校正回归
+│   ├── test_tab_techniques.py   滑音、连线、泛音、推弦和闷音测试
 │   ├── local_process.py         识谱进程取消与清理
 │   ├── test_omr.py              解析、识别与输入校验测试
 │   ├── test_notation.py         完整 XML、来源偏移与 TAB 降级测试
-│   └── fixtures/               公开印刷谱、独立预期音符、原创 TAB
+│   └── fixtures/               公开印刷谱、独立预期音符、原创 TAB 与小号混排
 ├── .tools/                      本机 OMR 引擎与依赖，不进入前端构建
+├── .omr-cache/                  001 至 006 本机快照、谱例、标注与浏览器对照，Git 忽略
 ├── tests/fixtures/              PDF、图片、MusicXML、WAV、MIDI 验证样本
 └── docs/
     ├── index.md                 本目录
